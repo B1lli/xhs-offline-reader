@@ -154,6 +154,34 @@ async function putMedia(url, dataUrl) {
   });
 }
 
+async function compressBlobToDataUrl(blob, maxWidth = 1080, quality = 0.82) {
+  try {
+    if (typeof createImageBitmap === 'function' && typeof OffscreenCanvas === 'function') {
+      const bitmap = await createImageBitmap(blob);
+      const scale = bitmap.width > maxWidth ? maxWidth / bitmap.width : 1;
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = new OffscreenCanvas(w, h);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      bitmap.close();
+      const outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+      return await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(outBlob);
+      });
+    }
+  } catch (_) {}
+  return await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
 async function fetchImageAsDataUrl(url) {
   if (!url) return null;
   const cached = await getMedia(url);
@@ -164,12 +192,7 @@ async function fetchImageAsDataUrl(url) {
     const res = await fetch(normalizedUrl, { credentials: 'omit' });
     if (!res.ok) return null;
     const blob = await res.blob();
-    const dataUrl = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result);
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
+    const dataUrl = await compressBlobToDataUrl(blob);
     await putMedia(url, dataUrl);
     return dataUrl;
   } catch (_) {

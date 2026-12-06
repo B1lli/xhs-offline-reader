@@ -475,9 +475,11 @@
   }
 
   // Click interceptor for offline / cached instant open
+  // IMPORTANT: preventDefault() & stopImmediatePropagation() MUST be called synchronously
+  // before any await, otherwise XHS native handler fires and fails with network error offline!
   document.addEventListener(
     'click',
-    async (e) => {
+    (e) => {
       if (window.__XHS_BYPASS_INTERCEPT__) return;
       if (e.target.closest('#xhs-offline-panel') || e.target.closest('#xhs-offline-modal-root')) return;
 
@@ -490,14 +492,27 @@
       const noteId = extractNoteIdFromElement(card);
       if (!noteId) return;
 
-      // Prevent native XHS navigation immediately when offline
-      const res = await sendBg({ action: 'GET_NOTE', noteId });
-      if (res.ok && res.note) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        showOfflineModal(res.note);
-      }
+      // Synchronously block native XHS click/navigation first
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+
+      sendBg({ action: 'GET_NOTE', noteId }).then((res) => {
+        if (res && res.ok && res.note) {
+          showOfflineModal(res.note);
+        } else {
+          // Not cached yet: if online, allow fallback open; if offline, show friendly toast
+          if (navigator.onLine) {
+            const target = card.querySelector('a.cover, img, .cover') || card;
+            window.__XHS_BYPASS_INTERCEPT__ = true;
+            target.click();
+            window.__XHS_BYPASS_INTERCEPT__ = false;
+          } else {
+            crawlStatusText = `该帖子 (${noteId.slice(0, 6)}...) 未在本地缓存中，请点「离线阅读器」查看已囤帖子`;
+            renderPanel();
+          }
+        }
+      });
     },
     true
   );

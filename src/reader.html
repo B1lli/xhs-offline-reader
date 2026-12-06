@@ -15,8 +15,12 @@
     </div>
     <div class="controls">
       <input type="text" id="r-search" placeholder="搜索标题 / 正文 / 作者 / 标签..." />
+      <select id="r-view-mode" style="padding:7px 10px;border:1px solid #ddd;border-radius:99px;font-size:13px;">
+        <option value="valid">完整正文 (推荐)</option>
+        <option value="all">全部已缓存 (含摘要)</option>
+        <option value="filtered">被筛掉 / 未抓正文</option>
+      </select>
       <button id="r-toggle-filters">筛选规则</button>
-      <button id="r-show-filtered">查看被筛掉的</button>
     </div>
   </header>
 
