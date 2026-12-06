@@ -186,10 +186,10 @@
         }
       }
 
-      // 2. Check if 2-hour effective target reached
-      if (currentStats && currentStats.reachedGoal) {
+      // 2. Only auto-stop if user explicitly enabled stopAtTarget
+      if (currentSettings.stopAtTarget && currentStats && currentStats.reachedGoal) {
         isCrawling = false;
-        crawlStatusText = `已完成！有效内容已达 ${currentStats.effectiveMinutes} 分钟`;
+        crawlStatusText = `已达标并自动停止！有效内容 ${currentStats.effectiveMinutes} 分钟`;
         renderPanel();
         break;
       }
@@ -222,7 +222,7 @@
 
         for (let i = 0; i < pendingCards.length; i++) {
           if (!isCrawling) break;
-          if (currentStats && currentStats.reachedGoal) break;
+          if (currentSettings.stopAtTarget && currentStats && currentStats.reachedGoal) break;
           const { card, id } = pendingCards[i];
           if (!document.contains(card)) continue;
 
@@ -239,15 +239,18 @@
       }
 
       if (!isCrawling) break;
-      if (currentStats && currentStats.reachedGoal) {
+      if (currentSettings.stopAtTarget && currentStats && currentStats.reachedGoal) {
         isCrawling = false;
-        crawlStatusText = `已完成！有效内容已达 ${currentStats.effectiveMinutes} 分钟`;
+        crawlStatusText = `已达标并自动停止！有效内容 ${currentStats.effectiveMinutes} 分钟`;
         renderPanel();
         break;
       }
 
       // 4. Scroll down with overlap (75% viewport) so no card at viewport edge is skipped
-      crawlStatusText = `本屏已全部缓存，向下滚动加载更多（还差 ${currentStats ? currentStats.remainingMinutes : currentSettings.targetMinutes} 分钟）`;
+      const scrollHint = currentStats && currentStats.reachedGoal
+        ? `已超目标（当前 ${currentStats.effectiveMinutes} 分钟），继续无限滚动囤帖...`
+        : `本屏已全部缓存，向下滚动加载更多（距 ${currentSettings.targetMinutes} 分钟参考线还差 ${currentStats ? currentStats.remainingMinutes : currentSettings.targetMinutes} 分钟）`;
+      crawlStatusText = scrollHint;
       renderPanel();
       const scrollStep = Math.round(window.innerHeight * 0.75);
       window.scrollBy({ top: scrollStep, behavior: 'smooth' });
@@ -477,6 +480,7 @@
           </div>
           <div class="xhs-op-field row">
             <label><input type="checkbox" id="xhs-f-detail" checked /> 深度抓正文与多图</label>
+            <label><input type="checkbox" id="xhs-f-stop" /> 达标后自动停</label>
           </div>
           <button id="xhs-f-save" class="primary full">保存筛选并重算有效时长</button>
         </div>
@@ -505,7 +509,8 @@
       fExclude: panel.querySelector('#xhs-f-exclude'),
       fLikes: panel.querySelector('#xhs-f-likes'),
       fImgOnly: panel.querySelector('#xhs-f-imgonly'),
-      fDetail: panel.querySelector('#xhs-f-detail')
+      fDetail: panel.querySelector('#xhs-f-detail'),
+      fStop: panel.querySelector('#xhs-f-stop')
     };
 
     panel.querySelector('#xhs-op-minimize').onclick = () => {
@@ -543,7 +548,8 @@
         excludeKeywords: parseList(uiRefs.fExclude.value),
         minLikes: Math.max(0, parseInt(uiRefs.fLikes.value, 10) || 0),
         onlyImageText: uiRefs.fImgOnly.checked,
-        autoOpenDetail: uiRefs.fDetail.checked
+        autoOpenDetail: uiRefs.fDetail.checked,
+        stopAtTarget: uiRefs.fStop.checked
       };
       const res = await sendBg({ action: 'SAVE_SETTINGS', settings: next });
       if (res.ok) {
@@ -568,6 +574,7 @@
     uiRefs.fLikes.value = currentSettings.minLikes || 0;
     uiRefs.fImgOnly.checked = Boolean(currentSettings.onlyImageText);
     uiRefs.fDetail.checked = Boolean(currentSettings.autoOpenDetail);
+    uiRefs.fStop.checked = Boolean(currentSettings.stopAtTarget);
     uiRefs.interceptChk.checked = Boolean(currentSettings.offlineIntercept);
   }
 
@@ -584,7 +591,7 @@
       uiRefs.total.textContent = currentStats.totalNotes;
     }
     uiRefs.status.textContent = crawlStatusText;
-    uiRefs.startBtn.textContent = isCrawling ? '暂停滚动缓存' : (currentStats && !currentStats.reachedGoal && currentStats.totalNotes > 0 ? '继续补齐至目标时长' : '开始自动滚动缓存');
+    uiRefs.startBtn.textContent = isCrawling ? '暂停滚动缓存' : (currentStats && currentStats.totalNotes > 0 ? '继续无限滚动缓存' : '开始无限滚动缓存');
     uiRefs.startBtn.classList.toggle('running', isCrawling);
   }
 

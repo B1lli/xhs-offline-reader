@@ -3,7 +3,8 @@
 
 (function (global) {
   const DEFAULT_SETTINGS = {
-    targetMinutes: 120, // 默认有效刷帖 2 小时 (120 分钟)
+    targetMinutes: 120, // 默认参考目标 2 小时 (120 分钟)
+    stopAtTarget: false, // 默认无限滚动，不强行停机；勾选后才在达到目标时长时自动停止
     baseReadSeconds: 18, // 每篇基础阅读耗时（秒）
     secondsPerImage: 4, // 每多一张图增加的耗时（秒）
     secondsPer100Chars: 7, // 每 100 字正文增加的耗时（秒）
