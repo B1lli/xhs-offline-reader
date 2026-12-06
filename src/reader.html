@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>小红书离线阅读器 · 2小时续航</title>
+  <link rel="stylesheet" href="reader.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">📕 小红书离线阅读器</div>
+    <div class="budget-pill" id="budget-pill">
+      有效阅读时长：<strong id="r-eff">0</strong> / <span id="r-target">120</span> 分钟
+      （<span id="r-pass">0</span> 篇有效 · 已筛掉 <span id="r-filtered">0</span> 篇）
+    </div>
+    <div class="controls">
+      <input type="text" id="r-search" placeholder="搜索标题 / 正文 / 作者 / 标签..." />
+      <button id="r-toggle-filters">筛选规则</button>
+      <button id="r-show-filtered">查看被筛掉的</button>
+    </div>
+  </header>
+
+  <section class="filter-drawer" id="filter-drawer" style="display:none;">
+    <div class="fd-row">
+      <label>目标时长(分钟) <input type="number" id="fd-target" min="5" max="600" value="120" /></label>
+      <label>最低点赞 <input type="number" id="fd-likes" min="0" value="0" /></label>
+      <label>只看关键词(逗号分隔) <input type="text" id="fd-include" placeholder="留空不限" /></label>
+      <label>屏蔽关键词(逗号分隔) <input type="text" id="fd-exclude" /></label>
+      <label><input type="checkbox" id="fd-imgonly" /> 仅图文</label>
+      <button id="fd-save" class="primary">应用筛选并重算2小时</button>
+    </div>
+    <div class="fd-hint" id="fd-hint"></div>
+  </section>
+
+  <main class="feed-wrap">
+    <div id="feed-grid" class="feed-grid"></div>
+    <div id="empty-state" class="empty-state" style="display:none;">
+      <h3>还没有匹配的离线帖子</h3>
+      <p>请先在联网状态下打开 <a href="https://www.xiaohongshu.com/explore" target="_blank">小红书网页版</a>，点击右下角悬浮条的「开始自动滚动缓存」，插件会自动滚动并补齐 2 小时有效内容。</p>
+    </div>
+  </main>
+
+  <div id="modal-root" class="modal-backdrop" style="display:none;">
+    <div class="modal-card">
+      <button class="modal-close" id="m-close">✕</button>
+      <div class="modal-left">
+        <img id="m-img" src="" alt="" />
+        <button class="nav-btn prev" id="m-prev">‹</button>
+        <button class="nav-btn next" id="m-next">›</button>
+        <div class="img-counter" id="m-counter">1 / 1</div>
+      </div>
+      <div class="modal-right">
+        <div class="m-meta">
+          <strong id="m-author"></strong>
+          <span id="m-likes"></span>
+        </div>
+        <h2 id="m-title"></h2>
+        <div id="m-desc" class="m-desc"></div>
+        <div id="m-tags" class="m-tags"></div>
+        <div class="m-actions">
+          <button id="m-dislike" class="danger">不感兴趣（扣除时长）</button>
+          <button id="m-block-author">屏蔽此作者</button>
+        </div>
+        <div id="m-comments" class="m-comments"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="filter-engine.js"></script>
+  <script src="reader.js"></script>
+</body>
+</html>

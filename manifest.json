@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "小红书离线缓存刷帖助手 (2小时续航版)",
+  "version": "1.0.1",
+  "description": "自动滚动并缓存小红书帖子（含正文、高清图、评论）到本地，支持按有效阅读时长（默认2小时，剔除不感兴趣内容后自动补齐）与多维度筛选，断网也能秒开刷帖。",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "tabs",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://www.xiaohongshu.com/*",
+    "https://*.xiaohongshu.com/*",
+    "https://*.xhscdn.com/*",
+    "http://*.xhscdn.com/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "action": {
+    "default_popup": "src/popup.html",
+    "default_title": "小红书离线缓存助手"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.xiaohongshu.com/*"
+      ],
+      "js": [
+        "src/filter-engine.js",
+        "src/content.js"
+      ],
+      "css": [
+        "src/content.css"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "src/page-hook.js",
+        "src/reader.html"
+      ],
+      "matches": [
+        "https://www.xiaohongshu.com/*"
+      ]
+    }
+  ]
+}

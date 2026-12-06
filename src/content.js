@@ -1,0 +1,626 @@
+// Content Script for xiaohongshu.com
+// 1. Injects page-hook.js into MAIN world at document_start
+// 2. Auto-scrolls & captures notes until effective (filtered) reading time reaches target (default 120 min)
+// 3. Intercepts card clicks when offline or offline-first mode is on, rendering instant cached modal
+
+(function () {
+  const HOOK_SOURCE = 'XHS_OFFLINE_CACHE_HOOK';
+
+  // 1. Inject MAIN world hook immediately
+  function injectHook() {
+    try {
+      const script = document.createElement('script');
+      script.src = chrome.runtime.getURL('src/page-hook.js');
+      script.async = false;
+      (document.head || document.documentElement).appendChild(script);
+      script.onload = () => script.remove();
+    } catch (_) {}
+  }
+  injectHook();
+
+  // State
+  let currentSettings = { ...XhsFilterEngine.DEFAULT_SETTINGS };
+  let currentStats = null;
+  let isCrawling = false;
+  let crawlStatusText = '就绪';
+  let visitedDetailIds = new Set();
+  let detailInFlight = false;
+  let uiRefs = {};
+
+  function sendBg(payload) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(payload, (res) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            resolve(res || { ok: false });
+          }
+        });
+      } catch (e) {
+        resolve({ ok: false, error: String(e) });
+      }
+    });
+  }
+
+  // Listen to messages from MAIN world hook
+  window.addEventListener('message', async (event) => {
+    if (event.source !== window || !event.data || event.data.source !== HOOK_SOURCE) return;
+    const { type, payload } = event.data;
+
+    if (type === 'FEED_BATCH' && payload && Array.isArray(payload.notes)) {
+      const res = await sendBg({ action: 'UPSERT_NOTES', notes: payload.notes });
+      if (res.ok && res.stats) {
+        currentStats = res.stats;
+        renderPanel();
+      }
+    } else if (type === 'NOTE_DETAIL' && payload && Array.isArray(payload.notes)) {
+      const res = await sendBg({ action: 'UPSERT_NOTES', notes: payload.notes });
+      for (const n of payload.notes) {
+        if (n && n.id) {
+          visitedDetailIds.add(n.id);
+          if (currentSettings.cacheImages) {
+            sendBg({ action: 'CACHE_NOTE_MEDIA', noteId: n.id, maxImages: 8 });
+          }
+        }
+      }
+      if (res.ok && res.stats) {
+        currentStats = res.stats;
+        renderPanel();
+      }
+    } else if (type === 'NOTE_COMMENTS' && payload && payload.noteId) {
+      await sendBg({
+        action: 'ATTACH_COMMENTS',
+        noteId: payload.noteId,
+        comments: payload.comments || []
+      });
+    }
+  });
+
+  // DOM fallback extraction for visible cards
+  function extractNoteIdFromElement(el) {
+    if (!el) return null;
+    const link = el.querySelector('a[href*="/explore/"], a[href*="/search_result/"]') || el.closest('a[href*="/explore/"], a[href*="/search_result/"]');
+    const href = (link && link.getAttribute('href')) || '';
+    const m = href.match(/\/(?:explore|search_result)\/([a-zA-Z0-9]{16,32})/);
+    if (m) return m[1];
+    const dataId = el.getAttribute('data-note-id') || el.getAttribute('data-id');
+    return dataId || null;
+  }
+
+  function scanVisibleDomCards() {
+    const cards = document.querySelectorAll('section.note-item, .note-item');
+    const batch = [];
+    cards.forEach((card) => {
+      const id = extractNoteIdFromElement(card);
+      if (!id) return;
+      const titleEl = card.querySelector('.title, a.title, .footer .title span');
+      const authorEl = card.querySelector('.author-wrapper .name, .name');
+      const likeEl = card.querySelector('.like-wrapper .count, .count');
+      const imgEl = card.querySelector('img');
+      const isVideo = Boolean(card.querySelector('.play-icon, [class*="video"]'));
+
+      const title = titleEl ? titleEl.textContent.trim() : '';
+      const author = authorEl ? authorEl.textContent.trim() : '';
+      const likes = likeEl ? likeEl.textContent.trim() : 0;
+      const cover = imgEl ? imgEl.src || imgEl.getAttribute('data-src') || '' : '';
+      const link = card.querySelector('a[href*="/explore/"], a[href*="/search_result/"]');
+      const href = link ? link.getAttribute('href') : `/explore/${id}`;
+
+      batch.push({
+        id,
+        title,
+        author,
+        likes,
+        cover,
+        images: cover ? [cover] : [],
+        type: isVideo ? 'video' : 'normal',
+        url: href.startsWith('http') ? href : `https://www.xiaohongshu.com${href}`,
+        hasDetail: false
+      });
+    });
+    return batch;
+  }
+
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function closeXhsNativeModal() {
+    const closeBtn =
+      document.querySelector('.close-circle, .close-box, [class*="close-mask"], .note-detail-mask .close') ||
+      document.querySelector('button[aria-label="关闭"]');
+    if (closeBtn) {
+      closeBtn.click();
+    } else {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    }
+  }
+
+  async function tryOpenCardForDetail(card, noteId) {
+    if (detailInFlight || visitedDetailIds.has(noteId)) return;
+    detailInFlight = true;
+    visitedDetailIds.add(noteId);
+    try {
+      card.scrollIntoView({ block: 'center', behavior: 'instant' });
+      await sleep(150);
+      const clickTarget = card.querySelector('a.cover, img, .cover') || card;
+      // Temporarily bypass our own offline interceptor
+      window.__XHS_BYPASS_INTERCEPT__ = true;
+      clickTarget.click();
+      window.__XHS_BYPASS_INTERCEPT__ = false;
+      await sleep(950);
+      closeXhsNativeModal();
+      await sleep(350);
+    } catch (_) {
+      window.__XHS_BYPASS_INTERCEPT__ = false;
+    } finally {
+      detailInFlight = false;
+    }
+  }
+
+  async function runCrawlLoop() {
+    if (isCrawling) return;
+    isCrawling = true;
+    crawlStatusText = '正在采集并计算 2 小时有效时长...';
+    renderPanel();
+
+    let stagnantRounds = 0;
+    let lastTotal = (currentStats && currentStats.totalNotes) || 0;
+
+    while (isCrawling) {
+      // 1. Scan DOM cards as fallback & merge
+      const domBatch = scanVisibleDomCards();
+      if (domBatch.length > 0) {
+        const res = await sendBg({ action: 'UPSERT_NOTES', notes: domBatch });
+        if (res.ok && res.stats) {
+          currentStats = res.stats;
+          renderPanel();
+        }
+      } else {
+        const st = await sendBg({ action: 'GET_STATS' });
+        if (st.ok) {
+          currentStats = st.stats;
+          currentSettings = st.settings;
+          renderPanel();
+        }
+      }
+
+      // 2. Check if 2-hour effective target reached
+      if (currentStats && currentStats.reachedGoal) {
+        isCrawling = false;
+        crawlStatusText = `已完成！有效内容已达 ${currentStats.effectiveMinutes} 分钟`;
+        renderPanel();
+        break;
+      }
+
+      // 3. Open ALL visible cards (that pass filter and lack detail) before scrolling
+      if (currentSettings.autoOpenDetail) {
+        const allCards = Array.from(document.querySelectorAll('section.note-item, .note-item'));
+        const pendingCards = [];
+        for (const card of allCards) {
+          const rect = card.getBoundingClientRect();
+          if (rect.bottom < 40 || rect.top > window.innerHeight - 40) continue;
+          const id = extractNoteIdFromElement(card);
+          if (!id || visitedDetailIds.has(id)) continue;
+
+          const existingRes = await sendBg({ action: 'GET_NOTE', noteId: id });
+          const existing = existingRes.note;
+          if (existing) {
+            if (existing.hasDetail) {
+              visitedDetailIds.add(id);
+              continue;
+            }
+            const evalRes = XhsFilterEngine.evaluateNote(existing, currentSettings);
+            if (!evalRes.pass) {
+              visitedDetailIds.add(id);
+              continue;
+            }
+          }
+          pendingCards.push({ card, id });
+        }
+
+        for (let i = 0; i < pendingCards.length; i++) {
+          if (!isCrawling) break;
+          if (currentStats && currentStats.reachedGoal) break;
+          const { card, id } = pendingCards[i];
+          if (!document.contains(card)) continue;
+
+          crawlStatusText = `正在抓取本屏第 ${i + 1}/${pendingCards.length} 篇详情（已获完整正文 ${currentStats ? currentStats.detailFetchedNotes : 0} 篇）`;
+          renderPanel();
+          await tryOpenCardForDetail(card, id);
+
+          const st = await sendBg({ action: 'GET_STATS' });
+          if (st.ok && st.stats) {
+            currentStats = st.stats;
+            renderPanel();
+          }
+        }
+      }
+
+      if (!isCrawling) break;
+      if (currentStats && currentStats.reachedGoal) {
+        isCrawling = false;
+        crawlStatusText = `已完成！有效内容已达 ${currentStats.effectiveMinutes} 分钟`;
+        renderPanel();
+        break;
+      }
+
+      // 4. Scroll down with overlap (75% viewport) so no card at viewport edge is skipped
+      crawlStatusText = `本屏已全部缓存，向下滚动加载更多（还差 ${currentStats ? currentStats.remainingMinutes : currentSettings.targetMinutes} 分钟）`;
+      renderPanel();
+      const scrollStep = Math.round(window.innerHeight * 0.75);
+      window.scrollBy({ top: scrollStep, behavior: 'smooth' });
+
+      await sleep(Math.max(900, currentSettings.scrollDelayMs || 1800));
+
+      const st = await sendBg({ action: 'GET_STATS' });
+      if (st.ok && st.stats) {
+        currentStats = st.stats;
+        if (currentStats.totalNotes <= lastTotal) {
+          stagnantRounds++;
+          if (stagnantRounds >= 5) {
+            window.scrollBy({ top: -300, behavior: 'instant' });
+            await sleep(300);
+            window.scrollBy({ top: 900, behavior: 'smooth' });
+            stagnantRounds = 0;
+          }
+        } else {
+          lastTotal = currentStats.totalNotes;
+          stagnantRounds = 0;
+        }
+        renderPanel();
+      }
+    }
+  }
+
+  function stopCrawl() {
+    isCrawling = false;
+    crawlStatusText = '已暂停采集';
+    renderPanel();
+  }
+
+  // Offline / Cached Instant Modal Viewer on xiaohongshu.com
+  function showOfflineModal(note) {
+    const old = document.getElementById('xhs-offline-modal-root');
+    if (old) old.remove();
+
+    const imgs = (note.imageDataUrls && note.imageDataUrls.length > 0)
+      ? note.imageDataUrls
+      : (note.images && note.images.length > 0)
+        ? note.images
+        : (note.coverDataUrl ? [note.coverDataUrl] : (note.cover ? [note.cover] : []));
+
+    let imgIdx = 0;
+    const readSec = XhsFilterEngine.estimateNoteReadSeconds(note, currentSettings);
+
+    const root = document.createElement('div');
+    root.id = 'xhs-offline-modal-root';
+    root.innerHTML = `
+      <div class="xhs-om-backdrop">
+        <div class="xhs-om-card">
+          <button class="xhs-om-close" title="关闭">✕</button>
+          <div class="xhs-om-left">
+            ${imgs.length > 0 ? `<img class="xhs-om-img" src="${imgs[0]}" alt="note image" />` : '<div class="xhs-om-noimg">暂无图片</div>'}
+            ${imgs.length > 1 ? `
+              <button class="xhs-om-nav prev">‹</button>
+              <button class="xhs-om-nav next">›</button>
+              <div class="xhs-om-counter">1 / ${imgs.length}</div>
+            ` : ''}
+          </div>
+          <div class="xhs-om-right">
+            <div class="xhs-om-badge-row">
+              <span class="xhs-om-badge offline">离线秒开缓存</span>
+              <span class="xhs-om-badge time">预计阅读 ${readSec}s</span>
+              ${note.hasDetail ? '<span class="xhs-om-badge detail">完整正文</span>' : '<span class="xhs-om-badge light">仅卡片摘要</span>'}
+            </div>
+            <div class="xhs-om-author">
+              <strong>${escapeHtml(note.author || '未知作者')}</strong>
+              <span class="xhs-om-likes">❤️ ${escapeHtml(String(note.likes || 0))}</span>
+            </div>
+            <h2 class="xhs-om-title">${escapeHtml(note.title || '无标题')}</h2>
+            <div class="xhs-om-desc">${escapeHtml(note.desc || '（该帖子暂未抓取正文详情，建议联网时开启“深度抓正文”重新滚动补充）').replace(/\n/g, '<br>')}</div>
+            ${note.tags && note.tags.length > 0 ? `
+              <div class="xhs-om-tags">
+                ${note.tags.map((t) => `<span class="xhs-om-tag">#${escapeHtml(t)}</span>`).join('')}
+              </div>
+            ` : ''}
+            <div class="xhs-om-actions">
+              <button class="xhs-om-btn danger" id="xhs-om-dislike">不感兴趣（扣除时长并屏蔽）</button>
+              <button class="xhs-om-btn" id="xhs-om-block-author">屏蔽作者</button>
+            </div>
+            ${note.comments && note.comments.length > 0 ? `
+              <div class="xhs-om-comments">
+                <h4>热门评论 (${note.comments.length})</h4>
+                ${note.comments.map((c) => `
+                  <div class="xhs-om-comment">
+                    <div class="xhs-om-c-user">${escapeHtml(c.user)} ${c.ipLocation ? `<span>· ${escapeHtml(c.ipLocation)}</span>` : ''}</div>
+                    <div class="xhs-om-c-text">${escapeHtml(c.content)}</div>
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(root);
+
+    const imgEl = root.querySelector('.xhs-om-img');
+    const counterEl = root.querySelector('.xhs-om-counter');
+    function updateImg() {
+      if (imgEl && imgs[imgIdx]) imgEl.src = imgs[imgIdx];
+      if (counterEl) counterEl.textContent = `${imgIdx + 1} / ${imgs.length}`;
+    }
+
+    root.querySelector('.xhs-om-close').onclick = () => root.remove();
+    root.querySelector('.xhs-om-backdrop').onclick = (e) => {
+      if (e.target.classList.contains('xhs-om-backdrop')) root.remove();
+    };
+    const prevBtn = root.querySelector('.xhs-om-nav.prev');
+    const nextBtn = root.querySelector('.xhs-om-nav.next');
+    if (prevBtn) prevBtn.onclick = () => { imgIdx = (imgIdx - 1 + imgs.length) % imgs.length; updateImg(); };
+    if (nextBtn) nextBtn.onclick = () => { imgIdx = (imgIdx + 1) % imgs.length; updateImg(); };
+
+    root.querySelector('#xhs-om-dislike').onclick = async () => {
+      const res = await sendBg({ action: 'MARK_DISLIKED', noteId: note.id });
+      if (res.ok) {
+        currentSettings = res.settings;
+        currentStats = res.stats;
+        renderPanel();
+      }
+      root.remove();
+    };
+
+    root.querySelector('#xhs-om-block-author').onclick = async () => {
+      if (!note.author) return;
+      const list = Array.from(new Set([...(currentSettings.blockedAuthors || []), note.author]));
+      const res = await sendBg({ action: 'SAVE_SETTINGS', settings: { blockedAuthors: list } });
+      if (res.ok) {
+        currentSettings = res.settings;
+        currentStats = res.stats;
+        renderPanel();
+      }
+      root.remove();
+    };
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // Click interceptor for offline / cached instant open
+  document.addEventListener(
+    'click',
+    async (e) => {
+      if (window.__XHS_BYPASS_INTERCEPT__) return;
+      if (e.target.closest('#xhs-offline-panel') || e.target.closest('#xhs-offline-modal-root')) return;
+
+      const card = e.target.closest('section.note-item, .note-item');
+      if (!card) return;
+
+      const shouldIntercept = !navigator.onLine || currentSettings.offlineIntercept;
+      if (!shouldIntercept) return;
+
+      const noteId = extractNoteIdFromElement(card);
+      if (!noteId) return;
+
+      // Prevent native XHS navigation immediately when offline
+      const res = await sendBg({ action: 'GET_NOTE', noteId });
+      if (res.ok && res.note) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        showOfflineModal(res.note);
+      }
+    },
+    true
+  );
+
+  // Floating Control Panel UI
+  function createPanel() {
+    if (document.getElementById('xhs-offline-panel')) return;
+    const panel = document.createElement('div');
+    panel.id = 'xhs-offline-panel';
+    panel.innerHTML = `
+      <div class="xhs-op-header">
+        <span class="xhs-op-logo">📕 离线刷2小时 <small style="opacity:0.85;font-weight:400;">v${chrome.runtime.getManifest().version}</small></span>
+        <div class="xhs-op-hbtns">
+          <button id="xhs-op-toggle-filter" title="筛选设置">筛选</button>
+          <button id="xhs-op-minimize" title="折叠">—</button>
+        </div>
+      </div>
+      <div class="xhs-op-body">
+        <div class="xhs-op-progress-wrap">
+          <div class="xhs-op-progress-text">
+            <span>有效时长：<strong id="xhs-op-eff-min">0</strong> / <span id="xhs-op-target-min">120</span> 分钟</span>
+            <span id="xhs-op-pct">0%</span>
+          </div>
+          <div class="xhs-op-bar"><div id="xhs-op-bar-fill"></div></div>
+        </div>
+        <div class="xhs-op-metrics">
+          <div>有效帖：<strong id="xhs-op-pass">0</strong></div>
+          <div>已过滤：<strong id="xhs-op-filtered">0</strong></div>
+          <div>通过率：<strong id="xhs-op-rate">100%</strong></div>
+          <div>总缓存：<strong id="xhs-op-total">0</strong></div>
+        </div>
+        <div class="xhs-op-status" id="xhs-op-status">就绪 · 仅计入筛选后感兴趣内容</div>
+        <div class="xhs-op-btns">
+          <button id="xhs-op-start" class="primary">开始自动滚动缓存</button>
+          <button id="xhs-op-reader">离线阅读器</button>
+        </div>
+        <label class="xhs-op-check">
+          <input type="checkbox" id="xhs-op-intercept" checked />
+          点击卡片优先秒开本地缓存（无网必开）
+        </label>
+        <div class="xhs-op-filter-box" id="xhs-op-filter-box" style="display:none;">
+          <div class="xhs-op-field">
+            <label>目标有效时长 (分钟)</label>
+            <input type="number" id="xhs-f-target" min="5" max="600" value="120" />
+          </div>
+          <div class="xhs-op-field">
+            <label>只看关键词（逗号分隔，留空不限）</label>
+            <input type="text" id="xhs-f-include" placeholder="如：穿搭,摄影,AI" />
+          </div>
+          <div class="xhs-op-field">
+            <label>屏蔽关键词（逗号分隔）</label>
+            <input type="text" id="xhs-f-exclude" placeholder="如：广告,代购,抽奖" />
+          </div>
+          <div class="xhs-op-field row">
+            <label>最低点赞 <input type="number" id="xhs-f-likes" min="0" value="0" style="width:65px" /></label>
+            <label><input type="checkbox" id="xhs-f-imgonly" /> 仅图文</label>
+          </div>
+          <div class="xhs-op-field row">
+            <label><input type="checkbox" id="xhs-f-detail" checked /> 深度抓正文与多图</label>
+          </div>
+          <button id="xhs-f-save" class="primary full">保存筛选并重算有效时长</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(panel);
+
+    uiRefs = {
+      panel,
+      body: panel.querySelector('.xhs-op-body'),
+      effMin: panel.querySelector('#xhs-op-eff-min'),
+      targetMin: panel.querySelector('#xhs-op-target-min'),
+      pct: panel.querySelector('#xhs-op-pct'),
+      barFill: panel.querySelector('#xhs-op-bar-fill'),
+      pass: panel.querySelector('#xhs-op-pass'),
+      filtered: panel.querySelector('#xhs-op-filtered'),
+      rate: panel.querySelector('#xhs-op-rate'),
+      total: panel.querySelector('#xhs-op-total'),
+      status: panel.querySelector('#xhs-op-status'),
+      startBtn: panel.querySelector('#xhs-op-start'),
+      readerBtn: panel.querySelector('#xhs-op-reader'),
+      interceptChk: panel.querySelector('#xhs-op-intercept'),
+      filterBox: panel.querySelector('#xhs-op-filter-box'),
+      fTarget: panel.querySelector('#xhs-f-target'),
+      fInclude: panel.querySelector('#xhs-f-include'),
+      fExclude: panel.querySelector('#xhs-f-exclude'),
+      fLikes: panel.querySelector('#xhs-f-likes'),
+      fImgOnly: panel.querySelector('#xhs-f-imgonly'),
+      fDetail: panel.querySelector('#xhs-f-detail')
+    };
+
+    panel.querySelector('#xhs-op-minimize').onclick = () => {
+      const hidden = uiRefs.body.style.display === 'none';
+      uiRefs.body.style.display = hidden ? 'block' : 'none';
+    };
+
+    panel.querySelector('#xhs-op-toggle-filter').onclick = () => {
+      const hidden = uiRefs.filterBox.style.display === 'none';
+      uiRefs.filterBox.style.display = hidden ? 'block' : 'none';
+    };
+
+    uiRefs.startBtn.onclick = () => {
+      if (isCrawling) stopCrawl();
+      else runCrawlLoop();
+    };
+
+    uiRefs.readerBtn.onclick = () => {
+      sendBg({ action: 'OPEN_READER' });
+    };
+
+    uiRefs.interceptChk.onchange = async () => {
+      const res = await sendBg({
+        action: 'SAVE_SETTINGS',
+        settings: { offlineIntercept: uiRefs.interceptChk.checked }
+      });
+      if (res.ok) currentSettings = res.settings;
+    };
+
+    panel.querySelector('#xhs-f-save').onclick = async () => {
+      const parseList = (s) => s.split(/[,，\n]/).map((x) => x.trim()).filter(Boolean);
+      const next = {
+        targetMinutes: Math.max(5, parseInt(uiRefs.fTarget.value, 10) || 120),
+        includeKeywords: parseList(uiRefs.fInclude.value),
+        excludeKeywords: parseList(uiRefs.fExclude.value),
+        minLikes: Math.max(0, parseInt(uiRefs.fLikes.value, 10) || 0),
+        onlyImageText: uiRefs.fImgOnly.checked,
+        autoOpenDetail: uiRefs.fDetail.checked
+      };
+      const res = await sendBg({ action: 'SAVE_SETTINGS', settings: next });
+      if (res.ok) {
+        currentSettings = res.settings;
+        currentStats = res.stats;
+        crawlStatusText = currentStats.reachedGoal
+          ? '筛选已更新：有效内容仍满足目标时长！'
+          : `筛选已更新：有效内容缺口 ${currentStats.remainingMinutes} 分钟，点击开始自动补齐`;
+        renderPanel();
+      }
+    };
+
+    syncSettingsToInputs();
+    renderPanel();
+  }
+
+  function syncSettingsToInputs() {
+    if (!uiRefs.fTarget) return;
+    uiRefs.fTarget.value = currentSettings.targetMinutes || 120;
+    uiRefs.fInclude.value = (currentSettings.includeKeywords || []).join(', ');
+    uiRefs.fExclude.value = (currentSettings.excludeKeywords || []).join(', ');
+    uiRefs.fLikes.value = currentSettings.minLikes || 0;
+    uiRefs.fImgOnly.checked = Boolean(currentSettings.onlyImageText);
+    uiRefs.fDetail.checked = Boolean(currentSettings.autoOpenDetail);
+    uiRefs.interceptChk.checked = Boolean(currentSettings.offlineIntercept);
+  }
+
+  function renderPanel() {
+    if (!uiRefs.effMin) return;
+    if (currentStats) {
+      uiRefs.effMin.textContent = currentStats.effectiveMinutes;
+      uiRefs.targetMin.textContent = currentStats.targetMinutes;
+      uiRefs.pct.textContent = `${currentStats.progressPercent}%`;
+      uiRefs.barFill.style.width = `${currentStats.progressPercent}%`;
+      uiRefs.pass.textContent = currentStats.passedNotes;
+      uiRefs.filtered.textContent = currentStats.filteredNotes;
+      uiRefs.rate.textContent = `${currentStats.passRate}%`;
+      uiRefs.total.textContent = currentStats.totalNotes;
+    }
+    uiRefs.status.textContent = crawlStatusText;
+    uiRefs.startBtn.textContent = isCrawling ? '暂停滚动缓存' : (currentStats && !currentStats.reachedGoal && currentStats.totalNotes > 0 ? '继续补齐至目标时长' : '开始自动滚动缓存');
+    uiRefs.startBtn.classList.toggle('running', isCrawling);
+  }
+
+  // Listen for commands from popup
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.action === 'TOGGLE_CRAWL') {
+      if (isCrawling) stopCrawl();
+      else runCrawlLoop();
+      sendResponse({ ok: true, isCrawling });
+    } else if (msg.action === 'REFRESH_STATS') {
+      sendBg({ action: 'GET_STATS' }).then((res) => {
+        if (res.ok) {
+          currentSettings = res.settings;
+          currentStats = res.stats;
+          syncSettingsToInputs();
+          renderPanel();
+        }
+        sendResponse({ ok: true });
+      });
+      return true;
+    }
+  });
+
+  // Initialize UI once DOM is ready
+  async function init() {
+    const res = await sendBg({ action: 'GET_STATS' });
+    if (res.ok) {
+      currentSettings = res.settings;
+      currentStats = res.stats;
+    }
+    createPanel();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

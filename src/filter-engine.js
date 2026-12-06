@@ -1,0 +1,191 @@
+// Filter & 2-Hour Effective Reading Duration Engine
+// Shared by content.js, background.js, popup.js, and reader.js
+
+(function (global) {
+  const DEFAULT_SETTINGS = {
+    targetMinutes: 120, // 默认有效刷帖 2 小时 (120 分钟)
+    baseReadSeconds: 18, // 每篇基础阅读耗时（秒）
+    secondsPerImage: 4, // 每多一张图增加的耗时（秒）
+    secondsPer100Chars: 7, // 每 100 字正文增加的耗时（秒）
+    maxSecondsPerNote: 90, // 单篇上限，防止单篇长文虚高时长
+    minLikes: 0, // 最低点赞数筛选
+    onlyImageText: false, // 仅看图文（过滤视频）
+    includeKeywords: [], // 偏好关键词（非空时，至少命中一个才算感兴趣）
+    excludeKeywords: ['广告', '推广', '代购', '招商', '加盟', '抽奖', '互粉'], // 屏蔽关键词
+    blockedAuthors: [], // 屏蔽作者名/ID
+    dislikedNoteIds: [], // 用户点过「不感兴趣」的帖子 ID
+    autoOpenDetail: true, // 采集时自动点开卡片抓取完整正文、多图与评论
+    cacheImages: true, // 将图片转存为离线 DataURL
+    offlineIntercept: true, // 在小红书页面拦截点击，离线或开启时秒开缓存
+    scrollDelayMs: 1800 // 滚动间隔（毫秒）
+  };
+
+  function parseCount(val) {
+    if (typeof val === 'number') return val;
+    if (!val) return 0;
+    const s = String(val).trim().replace(/,/g, '');
+    if (s.includes('万') || s.toLowerCase().includes('w')) {
+      const n = parseFloat(s);
+      return isNaN(n) ? 0 : Math.round(n * 10000);
+    }
+    if (s.includes('千') || s.toLowerCase().includes('k')) {
+      const n = parseFloat(s);
+      return isNaN(n) ? 0 : Math.round(n * 1000);
+    }
+    const n = parseInt(s, 10);
+    return isNaN(n) ? 0 : n;
+  }
+
+  function estimateNoteReadSeconds(note, settings = DEFAULT_SETTINGS) {
+    const cfg = { ...DEFAULT_SETTINGS, ...settings };
+    const titleLen = (note.title || '').length;
+    const descLen = (note.desc || '').length;
+    const totalChars = titleLen + descLen;
+    const imgCount = Math.max(1, (note.images && note.images.length) || (note.cover ? 1 : 0));
+    const commentBoost = Math.min(20, ((note.comments && note.comments.length) || 0) * 2.5);
+
+    let sec =
+      cfg.baseReadSeconds +
+      Math.max(0, imgCount - 1) * cfg.secondsPerImage +
+      (totalChars / 100) * cfg.secondsPer100Chars +
+      commentBoost;
+
+    if (note.type === 'video') {
+      sec += 15;
+    }
+    return Math.min(cfg.maxSecondsPerNote, Math.max(10, Math.round(sec)));
+  }
+
+  function evaluateNote(note, settings = DEFAULT_SETTINGS) {
+    const cfg = { ...DEFAULT_SETTINGS, ...settings };
+    if (!note || !note.id) {
+      return { pass: false, reason: 'invalid', readSeconds: 0 };
+    }
+
+    const dislikedSet = new Set(cfg.dislikedNoteIds || []);
+    if (dislikedSet.has(note.id) || note.disliked) {
+      return { pass: false, reason: 'disliked', readSeconds: 0 };
+    }
+
+    if (cfg.onlyImageText && note.type === 'video') {
+      return { pass: false, reason: 'video_filtered', readSeconds: 0 };
+    }
+
+    const likes = parseCount(note.likes);
+    if (cfg.minLikes > 0 && likes < cfg.minLikes) {
+      return { pass: false, reason: 'low_likes', readSeconds: 0 };
+    }
+
+    const authorName = (note.author || '').toLowerCase();
+    const authorId = (note.authorId || '').toLowerCase();
+    const blockedAuthors = (cfg.blockedAuthors || []).map((x) => x.trim().toLowerCase()).filter(Boolean);
+    if (blockedAuthors.length > 0) {
+      for (const b of blockedAuthors) {
+        if ((authorName && authorName.includes(b)) || (authorId && authorId === b)) {
+          return { pass: false, reason: `author:${b}`, readSeconds: 0 };
+        }
+      }
+    }
+
+    const searchable = [
+      note.title || '',
+      note.desc || '',
+      note.author || '',
+      ...(note.tags || [])
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    const excludes = (cfg.excludeKeywords || []).map((x) => x.trim().toLowerCase()).filter(Boolean);
+    for (const kw of excludes) {
+      if (searchable.includes(kw)) {
+        return { pass: false, reason: `exclude:${kw}`, readSeconds: 0 };
+      }
+    }
+
+    const includes = (cfg.includeKeywords || []).map((x) => x.trim().toLowerCase()).filter(Boolean);
+    if (includes.length > 0) {
+      const matched = includes.some((kw) => searchable.includes(kw));
+      if (!matched) {
+        return { pass: false, reason: 'not_in_include', readSeconds: 0 };
+      }
+    }
+
+    return {
+      pass: true,
+      reason: 'ok',
+      readSeconds: estimateNoteReadSeconds(note, cfg)
+    };
+  }
+
+  function computeBudgetStats(notes, settings = DEFAULT_SETTINGS) {
+    const cfg = { ...DEFAULT_SETTINGS, ...settings };
+    const targetSeconds = Math.max(60, (cfg.targetMinutes || 120) * 60);
+
+    let totalNotes = 0;
+    let passedNotes = 0;
+    let filteredNotes = 0;
+    let detailFetchedNotes = 0;
+    let mediaCachedNotes = 0;
+    let effectiveSeconds = 0;
+    const filteredReasons = {};
+
+    for (const note of notes) {
+      totalNotes++;
+      if (note.hasDetail) detailFetchedNotes++;
+      if (note.coverDataUrl || (note.imageDataUrls && note.imageDataUrls.length > 0)) {
+        mediaCachedNotes++;
+      }
+      const res = evaluateNote(note, cfg);
+      if (res.pass) {
+        passedNotes++;
+        effectiveSeconds += res.readSeconds;
+      } else {
+        filteredNotes++;
+        filteredReasons[res.reason] = (filteredReasons[res.reason] || 0) + 1;
+      }
+    }
+
+    const remainingSeconds = Math.max(0, targetSeconds - effectiveSeconds);
+    const passRate = totalNotes > 0 ? passedNotes / totalNotes : 1;
+    const avgEffectiveSecPerPass = passedNotes > 0 ? effectiveSeconds / passedNotes : cfg.baseReadSeconds + 8;
+    const estimatedMorePassNotesNeeded = Math.ceil(remainingSeconds / Math.max(10, avgEffectiveSecPerPass));
+    // 算入不感兴趣比例后，预计还需抓取的总帖子数
+    const safePassRate = Math.max(0.15, passRate);
+    const estimatedRawNotesToFetch = Math.ceil(estimatedMorePassNotesNeeded / safePassRate);
+
+    return {
+      totalNotes,
+      passedNotes,
+      filteredNotes,
+      detailFetchedNotes,
+      mediaCachedNotes,
+      effectiveSeconds,
+      effectiveMinutes: +(effectiveSeconds / 60).toFixed(1),
+      targetSeconds,
+      targetMinutes: cfg.targetMinutes || 120,
+      remainingSeconds,
+      remainingMinutes: +(remainingSeconds / 60).toFixed(1),
+      progressPercent: Math.min(100, +((effectiveSeconds / targetSeconds) * 100).toFixed(1)),
+      passRate: +(passRate * 100).toFixed(1),
+      estimatedMorePassNotesNeeded,
+      estimatedRawNotesToFetch,
+      reachedGoal: effectiveSeconds >= targetSeconds,
+      filteredReasons
+    };
+  }
+
+  const api = {
+    DEFAULT_SETTINGS,
+    parseCount,
+    estimateNoteReadSeconds,
+    evaluateNote,
+    computeBudgetStats
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  } else {
+    global.XhsFilterEngine = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : window));
