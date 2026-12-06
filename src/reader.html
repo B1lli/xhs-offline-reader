@@ -25,6 +25,12 @@
       <label>目标时长(分钟) <input type="number" id="fd-target" min="5" max="600" value="120" /></label>
       <label>最低点赞 <input type="number" id="fd-likes" min="0" value="0" /></label>
       <label>只看关键词(逗号分隔) <input type="text" id="fd-include" placeholder="留空不限" /></label>
+      <label>匹配方式
+        <select id="fd-match-mode">
+          <option value="or">并集 (任一)</option>
+          <option value="and">交集 (全部)</option>
+        </select>
+      </label>
       <label>屏蔽关键词(逗号分隔) <input type="text" id="fd-exclude" /></label>
       <label><input type="checkbox" id="fd-imgonly" /> 仅图文</label>
       <button id="fd-save" class="primary">应用筛选并重算2小时</button>

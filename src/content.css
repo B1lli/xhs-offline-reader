@@ -169,6 +169,55 @@
   margin-top: 4px;
 }
 
+.xhs-op-domain-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.xhs-op-domain-tabs .xhs-domain-tab {
+  flex: none;
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: 99px;
+  border: 1px solid #e5e5e5;
+  background: #fafafa;
+  color: #555;
+  cursor: pointer;
+}
+
+.xhs-op-domain-tabs .xhs-domain-tab.active {
+  background: #222;
+  border-color: #222;
+  color: #fff;
+}
+
+.xhs-op-tag-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+
+.xhs-op-tag-chips .xhs-tag-chip {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+  border: 1px solid #e0e0e0;
+  background: #fff;
+  color: #444;
+  cursor: pointer;
+}
+
+.xhs-op-tag-chips .xhs-tag-chip.selected {
+  background: #ffe8eb;
+  border-color: #ff2442;
+  color: #ff2442;
+  font-weight: 600;
+}
+
 /* Offline Modal */
 #xhs-offline-modal-root .xhs-om-backdrop {
   position: fixed;

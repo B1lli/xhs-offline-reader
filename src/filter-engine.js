@@ -2,6 +2,15 @@
 // Shared by content.js, background.js, popup.js, and reader.js
 
 (function (global) {
+  const DOMAIN_TAG_PRESETS = {
+    '科技/AI': ['AI', '效率工具', '独立开发', 'Mac', '数码', '开源'],
+    '旅行/攻略': ['旅行攻略', '自驾游', '小众景点', '酒店推荐', '露营', '出国游'],
+    '美食/探店': ['探店', '家常菜', '减脂餐', '咖啡', '烘焙', '奶茶'],
+    '穿搭/美妆': ['穿搭', '极简穿搭', '护肤', '妆容', '配饰', 'OOTD'],
+    '学习/职场': ['读书笔记', '英语学习', '副业', '职场', '考研', '时间管理'],
+    '摄影/生活': ['摄影', '胶片', '桌面搭建', '租房改造', '健身', '极简生活']
+  };
+
   const DEFAULT_SETTINGS = {
     targetMinutes: 120, // 默认参考目标 2 小时 (120 分钟)
     stopAtTarget: false, // 默认无限滚动，不强行停机；勾选后才在达到目标时长时自动停止
@@ -11,7 +20,8 @@
     maxSecondsPerNote: 90, // 单篇上限，防止单篇长文虚高时长
     minLikes: 0, // 最低点赞数筛选
     onlyImageText: false, // 仅看图文（过滤视频）
-    includeKeywords: [], // 偏好关键词（非空时，至少命中一个才算感兴趣）
+    includeKeywords: [], // 感兴趣 tag / 关键词（非空时，按 includeMatchMode 筛选）
+    includeMatchMode: 'or', // 'or' = 并集（满足任一 tag），'and' = 交集（必须同时包含所有 tag）
     excludeKeywords: ['广告', '推广', '代购', '招商', '加盟', '抽奖', '互粉'], // 屏蔽关键词
     blockedAuthors: [], // 屏蔽作者名/ID
     dislikedNoteIds: [], // 用户点过「不感兴趣」的帖子 ID
@@ -111,9 +121,17 @@
 
     const includes = (cfg.includeKeywords || []).map((x) => x.trim().toLowerCase()).filter(Boolean);
     if (includes.length > 0) {
-      const matched = includes.some((kw) => searchable.includes(kw));
+      const mode = cfg.includeMatchMode === 'and' ? 'and' : 'or';
+      const matched =
+        mode === 'and'
+          ? includes.every((kw) => searchable.includes(kw))
+          : includes.some((kw) => searchable.includes(kw));
       if (!matched) {
-        return { pass: false, reason: 'not_in_include', readSeconds: 0 };
+        return {
+          pass: false,
+          reason: mode === 'and' ? 'not_match_all_tags' : 'not_in_include',
+          readSeconds: 0
+        };
       }
     }
 
@@ -186,12 +204,22 @@
     };
   }
 
-  // Pre-filter check on card summary before opening detail modal (ignores missing_detail)
-  function passesPreFilter(note, settings = DEFAULT_SETTINGS) {
-    return evaluateNote({ ...note, hasDetail: true }, settings);
+  // Pre-filter check on card summary before opening detail modal:
+  // ignores missing_detail; in 'and' mode or search page, relaxes include match to 'or' so full detail + tags can be inspected
+  function passesPreFilter(note, settings = DEFAULT_SETTINGS, options = {}) {
+    const cfg = { ...DEFAULT_SETTINGS, ...settings };
+    if (options.inSearchPage) {
+      // On search page, XHS already matched the query; still enforce exclude/minLikes/onlyImageText/author
+      return evaluateNote({ ...note, hasDetail: true }, { ...cfg, includeKeywords: [] });
+    }
+    if (cfg.includeMatchMode === 'and' && (cfg.includeKeywords || []).length > 1) {
+      return evaluateNote({ ...note, hasDetail: true }, { ...cfg, includeMatchMode: 'or' });
+    }
+    return evaluateNote({ ...note, hasDetail: true }, cfg);
   }
 
   const api = {
+    DOMAIN_TAG_PRESETS,
     DEFAULT_SETTINGS,
     parseCount,
     estimateNoteReadSeconds,

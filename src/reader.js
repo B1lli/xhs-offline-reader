@@ -36,6 +36,7 @@ function syncFilterInputs() {
   document.getElementById('fd-target').value = settings.targetMinutes || 120;
   document.getElementById('fd-likes').value = settings.minLikes || 0;
   document.getElementById('fd-include').value = (settings.includeKeywords || []).join(', ');
+  document.getElementById('fd-match-mode').value = settings.includeMatchMode === 'and' ? 'and' : 'or';
   document.getElementById('fd-exclude').value = (settings.excludeKeywords || []).join(', ');
   document.getElementById('fd-imgonly').checked = Boolean(settings.onlyImageText);
 }
@@ -240,6 +241,7 @@ document.getElementById('fd-save').onclick = async () => {
     targetMinutes: Math.max(5, parseInt(document.getElementById('fd-target').value, 10) || 120),
     minLikes: Math.max(0, parseInt(document.getElementById('fd-likes').value, 10) || 0),
     includeKeywords: parseList(document.getElementById('fd-include').value),
+    includeMatchMode: document.getElementById('fd-match-mode').value === 'and' ? 'and' : 'or',
     excludeKeywords: parseList(document.getElementById('fd-exclude').value),
     onlyImageText: document.getElementById('fd-imgonly').checked
   };

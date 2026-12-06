@@ -273,6 +273,7 @@
       }
 
       // 3. Open ALL visible cards (that pass pre-filter and lack full detail) before scrolling
+      const inSearchPage = location.pathname.includes('/search_result');
       if (currentSettings.autoOpenDetail) {
         const allCards = Array.from(document.querySelectorAll('section.note-item, .note-item'));
         const pendingCards = [];
@@ -287,7 +288,7 @@
           const existing = existingRes.note;
           if (existing) {
             if (existing.hasDetail) continue;
-            const preEval = XhsFilterEngine.passesPreFilter(existing, currentSettings);
+            const preEval = XhsFilterEngine.passesPreFilter(existing, currentSettings, { inSearchPage });
             if (!preEval.pass) {
               detailAttempts.set(id, 99);
               continue;
@@ -539,19 +540,26 @@
         </label>
         <div class="xhs-op-filter-box" id="xhs-op-filter-box" style="display:none;">
           <div class="xhs-op-field">
-            <label>目标有效时长 (分钟)</label>
-            <input type="number" id="xhs-f-target" min="5" max="600" value="120" />
+            <label>领域热词快速选（点击添加/取消）</label>
+            <div class="xhs-op-domain-tabs" id="xhs-f-domain-tabs"></div>
+            <div class="xhs-op-tag-chips" id="xhs-f-tag-chips"></div>
           </div>
           <div class="xhs-op-field">
-            <label>只看关键词（逗号分隔，留空不限）</label>
-            <input type="text" id="xhs-f-include" placeholder="如：穿搭,摄影,AI" />
+            <label>已选 Tag / 关键词（逗号分隔，留空不限）</label>
+            <input type="text" id="xhs-f-include" placeholder="如：AI, 独立开发, 露营" />
+          </div>
+          <div class="xhs-op-field row">
+            <span>多 Tag 匹配：</span>
+            <label><input type="radio" name="xhs-match-mode" value="or" checked /> 并集 (任一)</label>
+            <label><input type="radio" name="xhs-match-mode" value="and" /> 交集 (全部)</label>
           </div>
           <div class="xhs-op-field">
             <label>屏蔽关键词（逗号分隔）</label>
             <input type="text" id="xhs-f-exclude" placeholder="如：广告,代购,抽奖" />
           </div>
           <div class="xhs-op-field row">
-            <label>最低点赞 <input type="number" id="xhs-f-likes" min="0" value="0" style="width:65px" /></label>
+            <label>参考时长 <input type="number" id="xhs-f-target" min="5" max="600" value="120" style="width:55px" /> 分</label>
+            <label>最低赞 <input type="number" id="xhs-f-likes" min="0" value="0" style="width:55px" /></label>
             <label><input type="checkbox" id="xhs-f-imgonly" /> 仅图文</label>
           </div>
           <div class="xhs-op-field row">
@@ -559,6 +567,10 @@
             <label><input type="checkbox" id="xhs-f-stop" /> 达标后自动停</label>
           </div>
           <button id="xhs-f-save" class="primary full">保存筛选并重算有效时长</button>
+          <div class="xhs-op-btns" style="margin-top:6px;margin-bottom:0;">
+            <button id="xhs-f-search-crawl" title="用已选 Tag 跳转到小红书搜索页并自动开囤">🔍 去搜索页定向囤帖</button>
+            <button id="xhs-f-next-tag" style="display:none;" title="并集模式下切换到下一个 Tag 的搜索页">下个 Tag ➔</button>
+          </div>
         </div>
       </div>
     `;
@@ -586,8 +598,98 @@
       fLikes: panel.querySelector('#xhs-f-likes'),
       fImgOnly: panel.querySelector('#xhs-f-imgonly'),
       fDetail: panel.querySelector('#xhs-f-detail'),
-      fStop: panel.querySelector('#xhs-f-stop')
+      fStop: panel.querySelector('#xhs-f-stop'),
+      fDomainTabs: panel.querySelector('#xhs-f-domain-tabs'),
+      fTagChips: panel.querySelector('#xhs-f-tag-chips'),
+      fSearchCrawl: panel.querySelector('#xhs-f-search-crawl'),
+      fNextTag: panel.querySelector('#xhs-f-next-tag')
     };
+
+    const parseList = (s) => s.split(/[,，\n]/).map((x) => x.trim()).filter(Boolean);
+    const domainNames = Object.keys(XhsFilterEngine.DOMAIN_TAG_PRESETS || {});
+    let activeDomain = domainNames[0] || '';
+
+    function renderDomainChips() {
+      if (!uiRefs.fDomainTabs || !uiRefs.fTagChips) return;
+      const selectedSet = new Set(parseList(uiRefs.fInclude.value).map((x) => x.toLowerCase()));
+      uiRefs.fDomainTabs.innerHTML = domainNames
+        .map((d) => `<button type="button" class="xhs-domain-tab ${d === activeDomain ? 'active' : ''}" data-domain="${escapeHtml(d)}">${escapeHtml(d)}</button>`)
+        .join('');
+      const tags = (XhsFilterEngine.DOMAIN_TAG_PRESETS && XhsFilterEngine.DOMAIN_TAG_PRESETS[activeDomain]) || [];
+      uiRefs.fTagChips.innerHTML = tags
+        .map((t) => `<button type="button" class="xhs-tag-chip ${selectedSet.has(t.toLowerCase()) ? 'selected' : ''}" data-tag="${escapeHtml(t)}">#${escapeHtml(t)}</button>`)
+        .join('');
+
+      uiRefs.fDomainTabs.querySelectorAll('.xhs-domain-tab').forEach((btn) => {
+        btn.onclick = () => {
+          activeDomain = btn.getAttribute('data-domain');
+          renderDomainChips();
+        };
+      });
+      uiRefs.fTagChips.querySelectorAll('.xhs-tag-chip').forEach((btn) => {
+        btn.onclick = () => {
+          const tag = btn.getAttribute('data-tag');
+          const list = parseList(uiRefs.fInclude.value);
+          const idx = list.findIndex((x) => x.toLowerCase() === tag.toLowerCase());
+          if (idx >= 0) list.splice(idx, 1);
+          else list.push(tag);
+          uiRefs.fInclude.value = list.join(', ');
+          renderDomainChips();
+        };
+      });
+    }
+
+    uiRefs.fInclude.oninput = renderDomainChips;
+
+    async function collectAndSaveFilters() {
+      const checkedMode = panel.querySelector('input[name="xhs-match-mode"]:checked');
+      const next = {
+        targetMinutes: Math.max(5, parseInt(uiRefs.fTarget.value, 10) || 120),
+        includeKeywords: parseList(uiRefs.fInclude.value),
+        includeMatchMode: checkedMode ? checkedMode.value : 'or',
+        excludeKeywords: parseList(uiRefs.fExclude.value),
+        minLikes: Math.max(0, parseInt(uiRefs.fLikes.value, 10) || 0),
+        onlyImageText: uiRefs.fImgOnly.checked,
+        autoOpenDetail: uiRefs.fDetail.checked,
+        stopAtTarget: uiRefs.fStop.checked
+      };
+      const res = await sendBg({ action: 'SAVE_SETTINGS', settings: next });
+      if (res.ok) {
+        currentSettings = res.settings;
+        currentStats = res.stats;
+      }
+      return res;
+    }
+
+    function navigateToSearch(queryText, queueIdx = 0) {
+      const url = `https://www.xiaohongshu.com/search_result?keyword=${encodeURIComponent(queryText)}&source=web_search_result_notes`;
+      chrome.storage.local.set({ xhs_auto_search_crawl: { active: true, queueIdx, ts: Date.now() } }, () => {
+        window.location.href = url;
+      });
+    }
+
+    uiRefs.fSearchCrawl.onclick = async () => {
+      await collectAndSaveFilters();
+      const kws = currentSettings.includeKeywords || [];
+      if (kws.length === 0) {
+        crawlStatusText = '请先勾选或输入至少 1 个感兴趣 Tag / 关键词！';
+        renderPanel();
+        return;
+      }
+      const query = currentSettings.includeMatchMode === 'and' ? kws.join(' ') : kws[0];
+      navigateToSearch(query, 0);
+    };
+
+    uiRefs.fNextTag.onclick = async () => {
+      const kws = currentSettings.includeKeywords || [];
+      if (kws.length <= 1) return;
+      const stored = await new Promise((r) => chrome.storage.local.get('xhs_auto_search_crawl', r));
+      const curIdx = (stored.xhs_auto_search_crawl && stored.xhs_auto_search_crawl.queueIdx) || 0;
+      const nextIdx = (curIdx + 1) % kws.length;
+      navigateToSearch(kws[nextIdx], nextIdx);
+    };
+
+    uiRefs.renderDomainChips = renderDomainChips;
 
     panel.querySelector('#xhs-op-minimize').onclick = () => {
       const hidden = uiRefs.body.style.display === 'none';
@@ -617,23 +719,10 @@
     };
 
     panel.querySelector('#xhs-f-save').onclick = async () => {
-      const parseList = (s) => s.split(/[,，\n]/).map((x) => x.trim()).filter(Boolean);
-      const next = {
-        targetMinutes: Math.max(5, parseInt(uiRefs.fTarget.value, 10) || 120),
-        includeKeywords: parseList(uiRefs.fInclude.value),
-        excludeKeywords: parseList(uiRefs.fExclude.value),
-        minLikes: Math.max(0, parseInt(uiRefs.fLikes.value, 10) || 0),
-        onlyImageText: uiRefs.fImgOnly.checked,
-        autoOpenDetail: uiRefs.fDetail.checked,
-        stopAtTarget: uiRefs.fStop.checked
-      };
-      const res = await sendBg({ action: 'SAVE_SETTINGS', settings: next });
+      const res = await collectAndSaveFilters();
       if (res.ok) {
-        currentSettings = res.settings;
-        currentStats = res.stats;
-        crawlStatusText = currentStats.reachedGoal
-          ? '筛选已更新：有效内容仍满足目标时长！'
-          : `筛选已更新：有效内容缺口 ${currentStats.remainingMinutes} 分钟，点击开始自动补齐`;
+        const modeLabel = currentSettings.includeMatchMode === 'and' ? '交集(AND)' : '并集(OR)';
+        crawlStatusText = `筛选已保存（${modeLabel}）：当前完整有效 ${currentStats.effectiveMinutes} 分钟`;
         renderPanel();
       }
     };
@@ -652,6 +741,14 @@
     uiRefs.fDetail.checked = Boolean(currentSettings.autoOpenDetail);
     uiRefs.fStop.checked = Boolean(currentSettings.stopAtTarget);
     uiRefs.interceptChk.checked = Boolean(currentSettings.offlineIntercept);
+    const mode = currentSettings.includeMatchMode === 'and' ? 'and' : 'or';
+    const modeRadio = uiRefs.panel.querySelector(`input[name="xhs-match-mode"][value="${mode}"]`);
+    if (modeRadio) modeRadio.checked = true;
+    if (uiRefs.renderDomainChips) uiRefs.renderDomainChips();
+    if (uiRefs.fNextTag) {
+      const showNext = mode === 'or' && (currentSettings.includeKeywords || []).length > 1;
+      uiRefs.fNextTag.style.display = showNext ? 'inline-block' : 'none';
+    }
   }
 
   function renderPanel() {
@@ -699,6 +796,19 @@
       currentStats = res.stats;
     }
     createPanel();
+
+    // Auto-start crawling if navigated here via "去搜索页定向囤帖"
+    if (location.pathname.includes('/search_result')) {
+      chrome.storage.local.get('xhs_auto_search_crawl', (stored) => {
+        const flag = stored && stored.xhs_auto_search_crawl;
+        if (flag && flag.active && Date.now() - (flag.ts || 0) < 30000) {
+          chrome.storage.local.set({ xhs_auto_search_crawl: { ...flag, active: false } });
+          setTimeout(() => {
+            if (!isCrawling) runCrawlLoop();
+          }, 1600);
+        }
+      });
+    }
   }
 
   if (document.readyState === 'loading') {

@@ -63,3 +63,19 @@ test('supports includeKeywords, minLikes, onlyImageText, blockedAuthors, and dis
     'disliked'
   );
 });
+
+test('supports AND (intersection) and OR (union) matching for multiple tags', () => {
+  const noteBoth = { id: 'n1', title: 'AI 独立开发实践', tags: ['AI', '独立开发'], hasDetail: true };
+  const noteOne = { id: 'n2', title: 'AI 工具合集', tags: ['AI'], hasDetail: true };
+
+  const orSettings = { ...engine.DEFAULT_SETTINGS, includeKeywords: ['AI', '独立开发'], includeMatchMode: 'or' };
+  const andSettings = { ...engine.DEFAULT_SETTINGS, includeKeywords: ['AI', '独立开发'], includeMatchMode: 'and' };
+
+  assert.equal(engine.evaluateNote(noteBoth, orSettings).pass, true);
+  assert.equal(engine.evaluateNote(noteOne, orSettings).pass, true);
+  assert.equal(engine.evaluateNote(noteBoth, andSettings).pass, true);
+  assert.equal(engine.evaluateNote(noteOne, andSettings).pass, false);
+  assert.equal(engine.evaluateNote(noteOne, andSettings).reason, 'not_match_all_tags');
+  // Pre-filter relaxes AND to OR so cards with 1 tag in title can still open detail to check full body/tags
+  assert.equal(engine.passesPreFilter({ id: 'n3', title: 'AI 教程', hasDetail: false }, andSettings).pass, true);
+});
