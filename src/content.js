@@ -23,7 +23,8 @@
   let currentStats = null;
   let isCrawling = false;
   let crawlStatusText = '就绪';
-  let visitedDetailIds = new Set();
+  let detailAttempts = new Map(); // noteId -> attempt count (max 2 retries on failure)
+  let detailArrivedResolvers = new Map(); // noteId -> resolver when API hook delivers detail
   let detailInFlight = false;
   let uiRefs = {};
 
@@ -58,7 +59,11 @@
       const res = await sendBg({ action: 'UPSERT_NOTES', notes: payload.notes });
       for (const n of payload.notes) {
         if (n && n.id) {
-          visitedDetailIds.add(n.id);
+          const resolveFn = detailArrivedResolvers.get(n.id);
+          if (resolveFn) {
+            detailArrivedResolvers.delete(n.id);
+            resolveFn(true);
+          }
           if (currentSettings.cacheImages) {
             sendBg({ action: 'CACHE_NOTE_MEDIA', noteId: n.id, maxImages: 8 });
           }
@@ -137,23 +142,96 @@
     }
   }
 
+  function extractDetailFromOpenModal(noteId) {
+    const modal = document.querySelector('#noteContainer, .note-detail-mask, .note-container');
+    if (!modal) return null;
+    const titleEl = modal.querySelector('#detail-title, .title');
+    const descEl = modal.querySelector('#detail-desc, .desc, .note-text');
+    const authorEl = modal.querySelector('.author-wrapper .username, .username, .author .name');
+    const imgEls = modal.querySelectorAll('.swiper-slide img, .media-container img, .note-slider img');
+    const tagEls = modal.querySelectorAll('a.tag, #hash-tag');
+    const commentEls = modal.querySelectorAll('.comment-item');
+
+    const title = titleEl ? titleEl.textContent.trim() : '';
+    const desc = descEl ? descEl.textContent.trim() : '';
+    const author = authorEl ? authorEl.textContent.trim() : '';
+    const images = Array.from(new Set(
+      Array.from(imgEls)
+        .map((im) => im.src || im.getAttribute('data-src') || '')
+        .filter((u) => u && !u.startsWith('data:') && !u.includes('avatar'))
+    ));
+    const tags = Array.from(tagEls).map((t) => t.textContent.replace(/^#/, '').trim()).filter(Boolean);
+    const comments = Array.from(commentEls).slice(0, 10).map((c) => ({
+      user: (c.querySelector('.author-wrapper .name, .name') || {}).textContent?.trim() || '匿名用户',
+      content: (c.querySelector('.content, .note-text') || {}).textContent?.trim() || '',
+      likes: 0,
+      ipLocation: ''
+    })).filter((c) => c.content);
+
+    if (!desc && !title && images.length === 0) return null;
+    return {
+      id: noteId,
+      title,
+      desc,
+      author,
+      images,
+      tags,
+      comments,
+      hasDetail: true
+    };
+  }
+
   async function tryOpenCardForDetail(card, noteId) {
-    if (detailInFlight || visitedDetailIds.has(noteId)) return;
+    if (detailInFlight) return false;
     detailInFlight = true;
-    visitedDetailIds.add(noteId);
+    const tries = (detailAttempts.get(noteId) || 0) + 1;
+    detailAttempts.set(noteId, tries);
+
     try {
       card.scrollIntoView({ block: 'center', behavior: 'instant' });
       await sleep(150);
+
+      // Prepare promise waiting for API hook NOTE_DETAIL
+      let apiResolved = false;
+      const apiWait = new Promise((resolve) => {
+        detailArrivedResolvers.set(noteId, () => {
+          apiResolved = true;
+          resolve(true);
+        });
+        setTimeout(() => {
+          detailArrivedResolvers.delete(noteId);
+          resolve(false);
+        }, 3200);
+      });
+
       const clickTarget = card.querySelector('a.cover, img, .cover') || card;
-      // Temporarily bypass our own offline interceptor
       window.__XHS_BYPASS_INTERCEPT__ = true;
       clickTarget.click();
       window.__XHS_BYPASS_INTERCEPT__ = false;
-      await sleep(950);
+
+      // Wait for either API hook detail or modal DOM ready (min 700ms for comments to arrive)
+      await apiWait;
+      if (apiResolved) {
+        await sleep(300);
+      } else {
+        // Fallback: extract full detail directly from the rendered modal DOM
+        const domDetail = extractDetailFromOpenModal(noteId);
+        if (domDetail) {
+          await sendBg({ action: 'UPSERT_NOTES', notes: [domDetail] });
+          if (currentSettings.cacheImages) {
+            sendBg({ action: 'CACHE_NOTE_MEDIA', noteId, maxImages: 8 });
+          }
+          apiResolved = true;
+        }
+      }
+
       closeXhsNativeModal();
       await sleep(350);
+      return apiResolved;
     } catch (_) {
       window.__XHS_BYPASS_INTERCEPT__ = false;
+      closeXhsNativeModal();
+      return false;
     } finally {
       detailInFlight = false;
     }
@@ -194,7 +272,7 @@
         break;
       }
 
-      // 3. Open ALL visible cards (that pass filter and lack detail) before scrolling
+      // 3. Open ALL visible cards (that pass pre-filter and lack full detail) before scrolling
       if (currentSettings.autoOpenDetail) {
         const allCards = Array.from(document.querySelectorAll('section.note-item, .note-item'));
         const pendingCards = [];
@@ -202,18 +280,16 @@
           const rect = card.getBoundingClientRect();
           if (rect.bottom < 40 || rect.top > window.innerHeight - 40) continue;
           const id = extractNoteIdFromElement(card);
-          if (!id || visitedDetailIds.has(id)) continue;
+          if (!id) continue;
+          if ((detailAttempts.get(id) || 0) >= 2) continue;
 
           const existingRes = await sendBg({ action: 'GET_NOTE', noteId: id });
           const existing = existingRes.note;
           if (existing) {
-            if (existing.hasDetail) {
-              visitedDetailIds.add(id);
-              continue;
-            }
-            const evalRes = XhsFilterEngine.evaluateNote(existing, currentSettings);
-            if (!evalRes.pass) {
-              visitedDetailIds.add(id);
+            if (existing.hasDetail) continue;
+            const preEval = XhsFilterEngine.passesPreFilter(existing, currentSettings);
+            if (!preEval.pass) {
+              detailAttempts.set(id, 99);
               continue;
             }
           }
@@ -226,7 +302,7 @@
           const { card, id } = pendingCards[i];
           if (!document.contains(card)) continue;
 
-          crawlStatusText = `正在抓取本屏第 ${i + 1}/${pendingCards.length} 篇详情（已获完整正文 ${currentStats ? currentStats.detailFetchedNotes : 0} 篇）`;
+          crawlStatusText = `正在抓取本屏第 ${i + 1}/${pendingCards.length} 篇完整正文（已完整抓取 ${currentStats ? currentStats.detailFetchedNotes : 0} 篇）`;
           renderPanel();
           await tryOpenCardForDetail(card, id);
 

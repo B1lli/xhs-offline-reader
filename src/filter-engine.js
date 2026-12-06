@@ -63,6 +63,11 @@
       return { pass: false, reason: 'invalid', readSeconds: 0 };
     }
 
+    // 必须抓取过正文详情，才视为完整可阅读帖子；仅封面摘要不计入有效阅读时长
+    if (!note.hasDetail) {
+      return { pass: false, reason: 'missing_detail', readSeconds: 0 };
+    }
+
     const dislikedSet = new Set(cfg.dislikedNoteIds || []);
     if (dislikedSet.has(note.id) || note.disliked) {
       return { pass: false, reason: 'disliked', readSeconds: 0 };
@@ -126,6 +131,7 @@
     let totalNotes = 0;
     let passedNotes = 0;
     let filteredNotes = 0;
+    let incompleteNotes = 0;
     let detailFetchedNotes = 0;
     let mediaCachedNotes = 0;
     let effectiveSeconds = 0;
@@ -134,6 +140,7 @@
     for (const note of notes) {
       totalNotes++;
       if (note.hasDetail) detailFetchedNotes++;
+      else incompleteNotes++;
       if (note.coverDataUrl || (note.imageDataUrls && note.imageDataUrls.length > 0)) {
         mediaCachedNotes++;
       }
@@ -148,7 +155,9 @@
     }
 
     const remainingSeconds = Math.max(0, targetSeconds - effectiveSeconds);
-    const passRate = totalNotes > 0 ? passedNotes / totalNotes : 1;
+    // 通过率按已完整抓详情的帖子算，避免把待抓摘要算成“被屏蔽”
+    const evaluatedDetailBase = detailFetchedNotes > 0 ? detailFetchedNotes : totalNotes;
+    const passRate = evaluatedDetailBase > 0 ? passedNotes / evaluatedDetailBase : 1;
     const avgEffectiveSecPerPass = passedNotes > 0 ? effectiveSeconds / passedNotes : cfg.baseReadSeconds + 8;
     const estimatedMorePassNotesNeeded = Math.ceil(remainingSeconds / Math.max(10, avgEffectiveSecPerPass));
     // 算入不感兴趣比例后，预计还需抓取的总帖子数
@@ -159,6 +168,7 @@
       totalNotes,
       passedNotes,
       filteredNotes,
+      incompleteNotes,
       detailFetchedNotes,
       mediaCachedNotes,
       effectiveSeconds,
@@ -176,11 +186,17 @@
     };
   }
 
+  // Pre-filter check on card summary before opening detail modal (ignores missing_detail)
+  function passesPreFilter(note, settings = DEFAULT_SETTINGS) {
+    return evaluateNote({ ...note, hasDetail: true }, settings);
+  }
+
   const api = {
     DEFAULT_SETTINGS,
     parseCount,
     estimateNoteReadSeconds,
     evaluateNote,
+    passesPreFilter,
     computeBudgetStats
   };
 

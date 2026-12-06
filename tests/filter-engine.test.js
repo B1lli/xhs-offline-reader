@@ -35,27 +35,31 @@ test('supports includeKeywords, minLikes, onlyImageText, blockedAuthors, and dis
   };
 
   assert.equal(
-    engine.evaluateNote({ id: 'ok_1', title: '富士胶片色调分享', likes: '1.2万', type: 'normal', author: 'alice' }, settings).pass,
+    engine.evaluateNote({ id: 'ok_1', title: '富士胶片色调分享', likes: '1.2万', type: 'normal', author: 'alice', hasDetail: true }, settings).pass,
     true
   );
   assert.equal(
-    engine.evaluateNote({ id: 'bad_kw', title: '今天吃什么', likes: 500, type: 'normal', author: 'alice' }, settings).reason,
+    engine.evaluateNote({ id: 'no_detail', title: '富士胶片色调分享', likes: '1.2万', type: 'normal', author: 'alice', hasDetail: false }, settings).reason,
+    'missing_detail'
+  );
+  assert.equal(
+    engine.evaluateNote({ id: 'bad_kw', title: '今天吃什么', likes: 500, type: 'normal', author: 'alice', hasDetail: true }, settings).reason,
     'not_in_include'
   );
   assert.equal(
-    engine.evaluateNote({ id: 'bad_video', title: '摄影vlog', likes: 500, type: 'video', author: 'alice' }, settings).reason,
+    engine.evaluateNote({ id: 'bad_video', title: '摄影vlog', likes: 500, type: 'video', author: 'alice', hasDetail: true }, settings).reason,
     'video_filtered'
   );
   assert.equal(
-    engine.evaluateNote({ id: 'bad_likes', title: '摄影教程', likes: 20, type: 'normal', author: 'alice' }, settings).reason,
+    engine.evaluateNote({ id: 'bad_likes', title: '摄影教程', likes: 20, type: 'normal', author: 'alice', hasDetail: true }, settings).reason,
     'low_likes'
   );
   assert.equal(
-    engine.evaluateNote({ id: 'bad_author', title: '摄影教程', likes: 500, type: 'normal', author: 'spam_user' }, settings).reason,
+    engine.evaluateNote({ id: 'bad_author', title: '摄影教程', likes: 500, type: 'normal', author: 'spam_user', hasDetail: true }, settings).reason,
     'author:spam_user'
   );
   assert.equal(
-    engine.evaluateNote({ id: 'disliked_1', title: '摄影教程', likes: 500, type: 'normal', author: 'alice' }, settings).reason,
+    engine.evaluateNote({ id: 'disliked_1', title: '摄影教程', likes: 500, type: 'normal', author: 'alice', hasDetail: true }, settings).reason,
     'disliked'
   );
 });
